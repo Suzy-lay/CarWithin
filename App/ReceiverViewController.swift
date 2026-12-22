@@ -4488,11 +4488,42 @@ extension ReceiverViewController {
 
     // MARK: 声音 / 车辆
 
+
+    /// 媒体 / 导航提示双音量滑杆（福特亿联版新增），即时生效并持久化。
+    private func dualVolumeSection() -> SettingsSection {
+        func row(_ title: String, key: String) -> SettingsRow {
+            let label = UILabel(); label.text = title
+            label.setContentHuggingPriority(.required, for: .horizontal)
+            let value = UILabel()
+            value.textAlignment = .right
+            value.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+            value.textColor = .secondaryLabel
+            value.widthAnchor.constraint(equalToConstant: 52).isActive = true
+            let slider = UISlider()
+            slider.minimumValue = 0; slider.maximumValue = 2
+            slider.value = Float(UserDefaults.standard.object(forKey: key) as? Double ?? 1)
+            value.text = "\(Int((slider.value * 100).rounded()))%"
+            slider.addAction(UIAction { [weak slider, weak value] _ in
+                guard let slider else { return }
+                UserDefaults.standard.set(Double(slider.value), forKey: key)
+                value?.text = "\(Int((slider.value * 100).rounded()))%"
+            }, for: .valueChanged)
+            let stack = UIStackView(arrangedSubviews: [label, slider, value])
+            stack.spacing = 12; stack.alignment = .center
+            stack.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
+            return .view(stack)
+        }
+        return SettingsSection(CWL("双音量"), footer: CWL("媒体音量管音乐，导航音量管播报和提示音，互不影响。100% 为原始音量，最高可放大到 200%。拖动即时生效。"), [
+            row(CWL("媒体音量"), key: CarPlayAudioGain.mediaKey),
+            row(CWL("导航音量"), key: CarPlayAudioGain.alertKey)
+        ])
+    }
+
     fileprivate func soundPage() -> SettingsPageController {
         page(CWL("声音")) { [unowned self] in
             guard outputMode == .browser else {
                 let phone = SoundOutput.phone
-                return [SettingsSection(footer: phone.explanation + " 停止 CarPlay 后普通音乐仍无声时，先在这里或控制中心选中耳机，并检查媒体音量。", [
+                return [dualVolumeSection(), SettingsSection(footer: phone.explanation + " 停止 CarPlay 后普通音乐仍无声时，先在这里或控制中心选中耳机，并检查媒体音量。", [
                     .info(CWL("声音输出"), CWL("由 iPhone 输出")),
                     .info("当前声音路由", audioRouteDescription),
                     .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
@@ -4522,7 +4553,7 @@ extension ReceiverViewController {
             let footer = videoOutputSwitch.isOn
                 ? CWL("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。")
                 : CWL("打开局域网接收页后可使用 Wi-Fi 伴音。更改在下次启动 CarPlay 时生效。")
-            return [SettingsSection(footer: footer, rows)]
+            return [dualVolumeSection(), SettingsSection(footer: footer, rows)]
         }
     }
 

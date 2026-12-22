@@ -14,6 +14,7 @@ enum MotorcycleProfile: String, CaseIterable {
     case cfmoto450MT, cfmoto450NK, cfmoto675NK, cfmoto800NKAdvanced
 
     case wuyangNWF150, storr500, vogeDS625X, wuyangNWZ150
+    case fordMondeo
 
     enum Transport { case easyConn, yunmo, thinkerRide, shouqu, erya, kove24, kove450RRH264, kove800XEY }
     var transport: Transport {
@@ -52,7 +53,7 @@ enum MotorcycleProfile: String, CaseIterable {
             .cfmoto500SR: "春风 500SR", .vogeSR150C: "无极 SR150C",
             .kove800XHard: "凯越 800X 硬汉", .kove800XEasyConn: "凯越 800X（23 款旅行版）", .kove800XTravel24: "凯越 800X（24 款旅行版）",
             .kove450R: "凯越 450R（曼岛一代）", .kove450RR: "凯越 450RR（曼岛二代）",
-            .kove450RRHighPerf: "凯越 450RR 高性能版", .kove450RRManIsland2: "凯越 450RR 曼岛Ⅱ", .ufr150vvl: "豪爵 UFR150 VVL"]
+            .kove450RRHighPerf: "凯越 450RR 高性能版", .kove450RRManIsland2: "凯越 450RR 曼岛Ⅱ", .ufr150vvl: "豪爵 UFR150 VVL", .fordMondeo: "福特蒙迪欧（无线亿联）"]
         return CWL(names[self]!)
     }
     var isExperimental: Bool {
@@ -105,6 +106,7 @@ enum MotorcycleProfile: String, CaseIterable {
 
     var width: Int {
         if let canvas = motoplayInitialCanvas { return canvas.width }
+        if self == .fordMondeo { return 1920 }
         if self == .wuyangNWF150 { return 600 }
         if self == .storr500 { return 480 }
         if self == .vogeDS625X { return Self.qjSaisai600RS.width }
@@ -121,6 +123,7 @@ enum MotorcycleProfile: String, CaseIterable {
     }
     var height: Int {
         if let canvas = motoplayInitialCanvas { return canvas.height }
+        if self == .fordMondeo { return 720 }
         if self == .wuyangNWF150 { return 726 }
         if self == .storr500 { return 624 }
         if self == .vogeDS625X { return Self.qjSaisai600RS.height }
@@ -152,6 +155,7 @@ enum MotorcycleProfile: String, CaseIterable {
     var defaultAddress: String {
         if [.benelli552X2024Test2, .benelli552X2025, .benelli552X2026].contains(self) { return "192.168.0.1" }
         if self == .zontes150D || self == .sundiroNS125LA || self == .kove450RRManIsland2 || self == .kove800XHard { return "192.168.13.1" }
+        if self == .fordMondeo { return "192.168.43.1" }
         if self == .zongshenRT150E { return "" }
         return transport == .yunmo ? "192.168.4.1" : ""
     }
@@ -174,6 +178,7 @@ enum MotorcycleProfile: String, CaseIterable {
         }
     }
     var instructions: String {
+        if self == .fordMondeo { return CWL("让 iPhone 加入车机 Wi-Fi，打开车机原厂无线亿联，再启动本机 CarPlay。车机 IP 默认 192.168.43.1，画面 1920×720，实际尺寸由车机协商。媒体与导航音量可在「声音」设置里分开调节。此档待实车验证。") }
         if self == .wuyangNWF150 { return CWL("打开智能扶手版仪表互联页面，加入仪表 Wi-Fi，结束原厂 App 投屏，再启动 CarPlay。此档使用 600×726 竖屏画布。") }
         if self == .storr500 { return CWL("加入仪表 Wi-Fi，打开仪表投屏页面后启动 CarPlay。480×638 面板按 480×624 竖屏输出。") }
         if self == .vogeDS625X { return CWL("退出咕咕行投屏，打开仪表的手机互联页面，连接仪表 Wi-Fi 后启动 CarPlay。支持仪表对时，输出尺寸由仪表协商。") }
@@ -324,6 +329,9 @@ enum MotorcycleProfile: String, CaseIterable {
         case .nwt150Pro2025:
             variant = .nwt150Pro2025; bitrate = 3_500_000
             acknowledgesChannelAuth = true
+        case .fordMondeo:
+            variant = .standard; bitrate = 8_000_000
+            acknowledgesChannelAuth = false
         default:
             variant = .standard; bitrate = 3_500_000
             acknowledgesChannelAuth = false

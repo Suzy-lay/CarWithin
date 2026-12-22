@@ -42,11 +42,37 @@ private final class AudioDatagramPort {
     deinit { stop() }
 }
 
+
+/// 媒体 / 导航提示双音量增益（福特亿联版新增）。1.0 = 原始音量，范围 0–2。
+enum CarPlayAudioGain {
+    static let mediaKey = "ford.mediaGain"
+    static let alertKey = "ford.alertGain"
+    static func gain(for category: String) -> Float {
+        let key: String
+        switch category {
+        case "alert": key = alertKey
+        case "media", "default", "compatibility": key = mediaKey
+        default: return 1
+        }
+        let value = UserDefaults.standard.object(forKey: key) as? Double ?? 1
+        return Float(min(2, max(0, value)))
+    }
+    static func apply(_ gain: Float, to buffer: AVAudioPCMBuffer) {
+        guard gain != 1, let channels = buffer.floatChannelData else { return }
+        let frames = Int(buffer.frameLength)
+        for ch in 0..<Int(buffer.format.channelCount) {
+            let samples = channels[ch]
+            for i in 0..<frames { samples[i] = max(-1, min(1, samples[i] * gain)) }
+        }
+    }
+}
+
 final class CarPlayAudio {
     let dataPort: UInt16
     let controlPort: UInt16
     let format: ReceiverAudioFormat
     let connectionID: UInt64
+    let audioCategory: String
     private let queue: DispatchQueue
     private let data: AudioDatagramPort
     private let control: AudioDatagramPort
@@ -82,8 +108,8 @@ final class CarPlayAudio {
     #endif
     var onLog: ((String) -> Void)?
     var onBrowserAudio: ((AVAudioPCMBuffer, UInt64) -> Void)?
-    init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
-        self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format
+    init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil, audioCategory: String = "") throws {
+        self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format; self.audioCategory = audioCategory
         decoder = try NativeAudioDecoder(format: format)
         output = decoder.output
         cipher = AudioStream(secret: secret, connectionID: connectionID)
@@ -105,6 +131,7 @@ final class CarPlayAudio {
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
             lastTimestamp = packet.timestamp
             guard let buffer = try decoder.decode(packet.samples) else { return }
+            CarPlayAudioGain.apply(CarPlayAudioGain.gain(for: audioCategory), to: buffer)
             if let onBrowserAudio {
                 onBrowserAudio(buffer, browserTimestamp(packet.timestamp, arrival: arrival))
                 return
