@@ -1,0 +1,60 @@
+name: Build Mondeo Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Bundle ID（留默认即可）"
+        required: false
+        default: "com.hanlinzhou.SameDeviceCarPlayPoC"
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    steps:
+      - name: Checkout forked CarWithin
+        uses: actions/checkout@v4
+
+      - name: Apply Ford Mondeo custom patch
+        run: |
+          if [ -f mondeo-custom.patch ] && [ ! -f App/CarPlayAudioGain.swift ]; then
+            git apply --3way mondeo-custom.patch || git apply mondeo-custom.patch
+          fi
+
+      - name: Generate Xcode project
+        env:
+          TDS_BUNDLE_IDENTIFIER: ${{ github.event.inputs.bundle_id || 'com.hanlinzhou.SameDeviceCarPlayPoC' }}
+        run: |
+          python3 Tools/generate_project.py
+
+      - name: Build unsigned Release app
+        env:
+          TDS_BUNDLE_IDENTIFIER: ${{ github.event.inputs.bundle_id || 'com.hanlinzhou.SameDeviceCarPlayPoC' }}
+        run: |
+          xcodebuild \
+            -project TDSCarKit.xcodeproj \
+            -scheme TDSCarKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/source \
+            PRODUCT_BUNDLE_IDENTIFIER="$TDS_BUNDLE_IDENTIFIER" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/source/Build/Products/Release-iphoneos/TDSCarKit.app"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          cd build/ipa
+          zip -qry ../CarWithin-Mondeo-unsigned.ipa Payload
+
+      - name: Upload Unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-Mondeo-unsigned-ipa
+          path: build/CarWithin-Mondeo-unsigned.ipa
+          retention-days: 30
