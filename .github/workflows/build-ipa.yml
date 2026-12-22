@@ -1,0 +1,28 @@
+name: Build unsigned IPA
+on:
+  push:
+    branches: [ford-dual-volume]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate project
+        run: python3 Tools/generate_project.py
+      - name: Build
+        run: |
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO PRODUCT_BUNDLE_IDENTIFIER=com.hanlinzhou.SameDeviceCarPlayPoC -derivedDataPath build/ci
+      - name: Package IPA
+        run: |
+          APP=$(find build/ci/Build/Products -name '*.app' -maxdepth 3 | head -1)
+          mkdir -p Payload && cp -R "$APP" Payload/
+          zip -qr CarWithin-Ford-unsigned.ipa Payload
+          ls -lh CarWithin-Ford-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-Ford-unsigned
+          path: CarWithin-Ford-unsigned.ipa
