@@ -1,0 +1,1370 @@
+diff --git a/App/CarPlayAudio.swift b/App/CarPlayAudio.swift
+index 48bf62d..4098aab 100644
+--- a/App/CarPlayAudio.swift
++++ b/App/CarPlayAudio.swift
+@@ -47,6 +47,7 @@ final class CarPlayAudio {
+     let controlPort: UInt16
+     let format: ReceiverAudioFormat
+     let connectionID: UInt64
++    let role: CarPlayAudioRole
+     private let queue: DispatchQueue
+     private let data: AudioDatagramPort
+     private let control: AudioDatagramPort
+@@ -61,6 +62,10 @@ final class CarPlayAudio {
+     private var queuedFrames = 0
+     private var active = true
+     private var playing = false
++    private var interrupted = false
++    #if os(iOS)
++    private var sessionObservers: [NSObjectProtocol] = []
++    #endif
+     private var rejected = 0
+     private var firstTimestamp: UInt32?
+     private var lastTimestamp: UInt32?
+@@ -82,8 +87,8 @@ final class CarPlayAudio {
+     #endif
+     var onLog: ((String) -> Void)?
+     var onBrowserAudio: ((AVAudioPCMBuffer, UInt64) -> Void)?
+-    init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
+-        self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format
++    init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, role: CarPlayAudioRole = .media, microphonePort: UInt16? = nil) throws {
++        self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format; self.role = role
+         decoder = try NativeAudioDecoder(format: format)
+         output = decoder.output
+         cipher = AudioStream(secret: secret, connectionID: connectionID)
+@@ -94,7 +99,75 @@ final class CarPlayAudio {
+             microphone = NativeMicrophone(secret: secret, connectionID: connectionID, address: peerAddress, port: microphonePort, format: format)
+         }
+         data.onPacket = { [weak self] in self?.receive($0) }
++        #if os(iOS)
++        installSessionObservers()
++        #endif
++    }
++
++    #if os(iOS)
++    private func installSessionObservers() {
++        let center = NotificationCenter.default
++        let interruption = center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
++            guard let self,
++                  let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
++                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
++            self.queue.async { [weak self] in
++                guard let self, self.active else { return }
++                switch type {
++                case .began:
++                    self.interrupted = true
++                    self.player?.pause()
++                    self.buffering = true
++                    self.onLog?(CWL("音频中断开始（通话/系统打断），暂停 {1} 流", [self.role.displayName]))
++                case .ended:
++                    self.interrupted = false
++                    self.recoverAfterInterruption(reason: CWL("通话/中断结束"))
++                @unknown default:
++                    break
++                }
++            }
++        }
++        let routeChange = center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] note in
++            guard let self,
++                  let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
++                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
++            guard reason == .oldDeviceUnavailable || reason == .newDeviceAvailable || reason == .categoryChange else { return }
++            self.queue.async { [weak self] in
++                guard let self, self.active, self.playing, !self.interrupted else { return }
++                if self.engine?.isRunning != true {
++                    self.recoverAfterInterruption(reason: CWL("音频路由变化"))
++                }
++            }
++        }
++        sessionObservers = [interruption, routeChange]
++    }
++
++    private func recoverAfterInterruption(reason: String) {
++        guard active, playing else { return }
++        do {
++            let session = AVAudioSession.sharedInstance()
++            let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride
++            var options: AVAudioSession.CategoryOptions = needsDuplexCategory
++                ? [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
++                : []
++            if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
++            let category: AVAudioSession.Category = needsDuplexCategory ? .playAndRecord : .playback
++            try session.setCategory(category, mode: .default, options: options)
++            try session.setActive(true)
++            if let engine, !engine.isRunning {
++                try engine.start()
++            }
++            if queuedFrames > 0 {
++                player?.play()
++                buffering = false
++            }
++            onLog?(CWL("{1} 音频流已在 {2} 后自动恢复", [role.displayName, reason]))
++        } catch {
++            retryPlaybackAt = ProcessInfo.processInfo.systemUptime + 0.5
++            onLog?(CWL("{1} 音频流恢复失败（{2}）：{3}", [role.displayName, reason, error.localizedDescription]))
++        }
+     }
++    #endif
+     private func receive(_ wire: Data) {
+         guard active else { return }
+         do {
+@@ -105,10 +178,12 @@ final class CarPlayAudio {
+             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
+             lastTimestamp = packet.timestamp
+             guard let buffer = try decoder.decode(packet.samples) else { return }
++            CarPlayAudioGain.shared.apply(to: buffer, role: role)
+             if let onBrowserAudio {
+                 onBrowserAudio(buffer, browserTimestamp(packet.timestamp, arrival: arrival))
+                 return
+             }
++            guard !interrupted else { return }
+             let frames = Int(buffer.frameLength)
+             guard queuedFrames + frames <= format.sampleRate * 2 else { overflowPackets += 1; return }
+             if !playing {
+@@ -118,7 +193,8 @@ final class CarPlayAudio {
+                 #if os(iOS)
+                 let session = AVAudioSession.sharedInstance()
+                 let needsDuplexCategory = microphone != nil || Self.hasSpeakerOverride
+-                var options: AVAudioSession.CategoryOptions = needsDuplexCategory ? [.defaultToSpeaker] : []
++                var options: AVAudioSession.CategoryOptions = needsDuplexCategory
++                    ? [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP] : []
+                 if BackgroundKeepAlive.holdsAudioSession { options.insert(.mixWithOthers) }
+                 let category: AVAudioSession.Category = needsDuplexCategory ? .playAndRecord : .playback
+                 if session.category != category || session.mode != .default || session.categoryOptions != options {
+@@ -129,7 +205,7 @@ final class CarPlayAudio {
+                     // In the same-device session CarAudio is our own virtual CarPlay receiver.
+                     // Feeding decoded audio back into that route leaves the physical speaker silent.
+                     if session.category != .playAndRecord {
+-                        try session.setCategory(.playAndRecord, mode: .default, options: options.union(.defaultToSpeaker))
++                        try session.setCategory(.playAndRecord, mode: .default, options: options.union([.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]))
+                     }
+                     do {
+                         try session.overrideOutputAudioPort(.speaker)
+@@ -241,6 +317,10 @@ final class CarPlayAudio {
+     }
+     private func stopOnQueue() {
+         guard active else { return }; active = false
++        #if os(iOS)
++        sessionObservers.forEach(NotificationCenter.default.removeObserver)
++        sessionObservers.removeAll()
++        #endif
+         if let microphone { DispatchQueue.main.async { microphone.stop() } }; microphone = nil
+         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
+         if playing {
+diff --git a/App/CarPlayAudioGain.swift b/App/CarPlayAudioGain.swift
+new file mode 100644
+index 0000000..91b12c3
+--- /dev/null
++++ b/App/CarPlayAudioGain.swift
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++import AVFoundation
++import Foundation
++
++/// Distinguishes CarPlay audio streams so music and navigation prompts can be adjusted
++/// independently while telephony and Siri remain completely untouched.
++enum CarPlayAudioRole: String, Equatable {
++    case media
++    case alert
++    case passthrough
++
++    var displayName: String {
++        switch self {
++        case .media: return CWL("媒体")
++        case .alert: return CWL("导航提示")
++        case .passthrough: return CWL("通话/Siri（直通）")
++        }
++    }
++}
++
++/// Thread-safe, persisted gain controller (0–200%, 100% = unity) for CarPlay media and alert streams.
++/// Changes take effect immediately on the next decoded PCM packet (~20 ms) with no stream restart.
++final class CarPlayAudioGain {
++    static let shared = CarPlayAudioGain()
++
++    static let didChangeNotification = Notification.Name("CarWithinAudioGainDidChange")
++
++    private static let mediaKey = "carPlayMediaGainPercent"
++    private static let alertKey = "carPlayAlertGainPercent"
++    private static let enabledKey = "carPlayDualVolumeEnabled"
++
++    private let lock = NSLock()
++    private var _mediaPercent: Int
++    private var _alertPercent: Int
++    private var _dualVolumeEnabled: Bool
++
++    private init() {
++        let defaults = UserDefaults.standard
++        let savedMedia = defaults.object(forKey: Self.mediaKey) as? Int ?? 100
++        let savedAlert = defaults.object(forKey: Self.alertKey) as? Int ?? 100
++        _mediaPercent = Self.clampPercent(savedMedia)
++        _alertPercent = Self.clampPercent(savedAlert)
++        _dualVolumeEnabled = defaults.object(forKey: Self.enabledKey) as? Bool ?? true
++    }
++
++    static func clampPercent(_ value: Int) -> Int {
++        min(200, max(0, value))
++    }
++
++    var mediaPercent: Int {
++        get { lock.withLock { _mediaPercent } }
++        set {
++            let clamped = Self.clampPercent(newValue)
++            let changed = lock.withLock { () -> Bool in
++                guard _mediaPercent != clamped else { return false }
++                _mediaPercent = clamped
++                return true
++            }
++            if changed {
++                UserDefaults.standard.set(clamped, forKey: Self.mediaKey)
++                NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
++            }
++        }
++    }
++
++    var alertPercent: Int {
++        get { lock.withLock { _alertPercent } }
++        set {
++            let clamped = Self.clampPercent(newValue)
++            let changed = lock.withLock { () -> Bool in
++                guard _alertPercent != clamped else { return false }
++                _alertPercent = clamped
++                return true
++            }
++            if changed {
++                UserDefaults.standard.set(clamped, forKey: Self.alertKey)
++                NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
++            }
++        }
++    }
++
++    var isDualVolumeEnabled: Bool {
++        get { lock.withLock { _dualVolumeEnabled } }
++        set {
++            let changed = lock.withLock { () -> Bool in
++                guard _dualVolumeEnabled != newValue else { return false }
++                _dualVolumeEnabled = newValue
++                return true
++            }
++            if changed {
++                UserDefaults.standard.set(newValue, forKey: Self.enabledKey)
++                NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
++            }
++        }
++    }
++
++    func resetDefaults() {
++        mediaPercent = 100
++        alertPercent = 100
++    }
++
++    /// Classifies an incoming CarPlay RTSP audio stream by its stream type and audioType string.
++    /// - Telephony, speech recognition (Siri), and microphone-bearing streams always return `.passthrough`.
++    /// - Stream type 101 (alt/alert channel) or audioType "alert" returns `.alert`.
++    /// - Stream type 102 or 100 media/default playback returns `.media`.
++    static func classify(streamType: Int, audioType: String, requestsMicrophone: Bool) -> CarPlayAudioRole {
++        let normalized = audioType.lowercased()
++        if requestsMicrophone || normalized == "telephony" || normalized == "speechrecognition" {
++            return .passthrough
++        }
++        if normalized == "alert" || streamType == 101 {
++            return .alert
++        }
++        return .media
++    }
++
++    /// Returns the linear gain factor (0.0…2.0) for the given stream role.
++    func linearGain(for role: CarPlayAudioRole) -> Float {
++        switch role {
++        case .passthrough:
++            return 1.0
++        case .media:
++            return Float(mediaPercent) / 100.0
++        case .alert:
++            return Float(alertPercent) / 100.0
++        }
++    }
++
++    /// Applies real-time gain to a Float32 PCM buffer in place.
++    /// At 100% (unity) or `.passthrough`, returns immediately with bit-exact audio.
++    /// Above 100% (up to 200%), applies smooth soft-limiting above 0.92 to prevent harsh clipping.
++    func apply(to buffer: AVAudioPCMBuffer, role: CarPlayAudioRole) {
++        let gain = linearGain(for: role)
++        if gain == 1.0 { return }
++        guard let channelData = buffer.floatChannelData else { return }
++        let channels = Int(buffer.format.channelCount)
++        let frames = Int(buffer.frameLength)
++        guard channels > 0, frames > 0 else { return }
++
++        if gain <= 0.0 {
++            for ch in 0..<channels {
++                channelData[ch].initialize(repeating: 0, count: frames)
++            }
++            return
++        }
++
++        if gain < 1.0 {
++            for ch in 0..<channels {
++                let samples = channelData[ch]
++                for i in 0..<frames {
++                    samples[i] *= gain
++                }
++            }
++            return
++        }
++
++        // Boost (101%–200%): linear below knee (0.92), smooth tanh soft-clipping above knee.
++        let knee: Float = 0.92
++        let headroom: Float = 1.0 - knee
++        for ch in 0..<channels {
++            let samples = channelData[ch]
++            for i in 0..<frames {
++                let scaled = samples[i] * gain
++                let magnitude = abs(scaled)
++                if magnitude <= knee {
++                    samples[i] = scaled
++                } else {
++                    let excess = (magnitude - knee) / headroom
++                    let limited = knee + headroom * tanhf(excess)
++                    samples[i] = scaled >= 0 ? limited : -limited
++                }
++            }
++        }
++    }
++}
+diff --git a/App/CarPlayMediaSession.swift b/App/CarPlayMediaSession.swift
+index 919086c..689f258 100644
+--- a/App/CarPlayMediaSession.swift
++++ b/App/CarPlayMediaSession.swift
+@@ -135,9 +135,10 @@ final class CarPlayMediaSession {
+                     let requestsMicrophone = type.intValue == 100 && ["telephony", "speechrecognition", "default"].contains(audioType)
+                         && ((stream["input"] as? Bool) == true || (stream["dataPort"] as? NSNumber)?.intValue ?? 0 > 0)
+                     let microphonePort = requestsMicrophone ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil
++                    let role = CarPlayAudioGain.classify(streamType: type.intValue, audioType: audioType, requestsMicrophone: requestsMicrophone)
+                     audio.removeValue(forKey: type.intValue)?.stop()
+                     let output = try CarPlayAudio(secret: secret, peerAddress: peerAddress,
+-                        connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort)
++                        connectionID: connectionID.uint64Value, format: format, role: role, microphonePort: microphonePort)
+                     output.onLog = { [weak self] in self?.onLog?($0) }
+                     // Keep calls and Siri on the iPhone; only intended playback goes to LAN viewers.
+                     if let onBrowserAudio, !requestsMicrophone, !["telephony", "speechrecognition"].contains(audioType) {
+@@ -148,7 +149,7 @@ final class CarPlayMediaSession {
+                     hadAudio = true
+                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,
+                                     "streamConnectionID": connectionID])
+-                    onLog?(CWL("音频流 {1} 已就绪：{2} {3} Hz / {4} 声道", [String(describing: type), String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
++                    onLog?(CWL("音频流 {1}（{5}）已就绪：{2} {3} Hz / {4} 声道", [String(describing: type), String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels), role.displayName]))
+                     continue
+                 }
+                 guard type.intValue == 110 || (type.intValue == 111 && browserScreens != nil && verifiedStreams != nil), let connectionID = stream["streamConnectionID"] as? NSNumber,
+diff --git a/App/CfmotoOutput.swift b/App/CfmotoOutput.swift
+index 69a1d99..61dcebf 100644
+--- a/App/CfmotoOutput.swift
++++ b/App/CfmotoOutput.swift
+@@ -27,10 +27,31 @@ struct CfmotoProfile: Equatable {
+     var packageOverride: String? = nil
+     var usesAdvancedEasyConnProfile = false
+     var overridesLegacyCaptureSize = false
++    /// 画面四角圆角裁剪开关（福特蒙迪欧带鱼屏预设支持）。
++    var roundedCorners = false
++    /// 自适应帧率 30/60 FPS 开关：画面活跃且 Wi-Fi 链路流畅时升至 60 FPS，静止或拥塞时回落 30 FPS。
++    var adaptiveFrameRate = false
+ 
+     static let fiveInch = CfmotoProfile(width: 800, height: 386, fps: 25, bitrate: 2_500_000, label: "春风 5 寸")
+     static let sixInch = CfmotoProfile(width: 1024, height: 515, fps: 30, bitrate: 4_500_000, label: "春风 6.2 寸")
+ 
++    /// 2022 福特蒙迪欧豪华版无线亿联（EasyConn/PXC）：默认 1920×720@30fps、8 Mbps，支持车机尺寸协商、圆角与 30/60 FPS 自适应。
++    static func fordMondeo(roundedCorners: Bool, adaptiveFrameRate: Bool) -> CfmotoProfile {
++        var profile = CfmotoProfile(
++            width: 1920, height: 720,
++            fps: adaptiveFrameRate ? 60 : 30,
++            bitrate: 8_000_000,
++            label: "福特蒙迪欧"
++        )
++        profile.discoversEasyConn = true
++        profile.pxcVariant = .fordMondeo
++        profile.acknowledgesChannelAuth = true
++        profile.acknowledgesInstrumentLog = true
++        profile.roundedCorners = roundedCorners
++        profile.adaptiveFrameRate = adaptiveFrameRate
++        return profile
++    }
++
+     var encodeWidth: Int { width - width % 2 }
+     var encodeHeight: Int { height % 2 == 0 ? height : height + 1 }
+     var sourceFPS: Int { max(30, fps) }
+@@ -127,6 +148,9 @@ final class CfmotoOutput {
+         private var encoder: H264Encoder?
+         private var scaledBuffer: CVPixelBuffer?
+         private var scaledBufferSize = (0, 0)
++        private var roundedMask: CIImage?
++        private var roundedMaskSize = (0, 0)
++        private var lastDecodedAt = 0.0
+         private let testPattern: Bool
+         private var testPatternBuffer: CVPixelBuffer?
+         private var parameters = VideoParameterSets(codec: .h264)
+@@ -248,9 +272,14 @@ final class CfmotoOutput {
+                             encodeWidth = size.width
+                             encodeHeight = size.height
+                             // 极核逻辑：用仪表报的 fps，码率按 2.5 Mbit/s @25 FPS 线性换算。
+-                            // 例：仪表报 25 → 2.5 Mbit/s，报 30 → 3.0 Mbit/s。
+-                            effectiveFps = profile.pxcVariant == .easyConnLegacy ? 30 : ((profile == .fiveInch || isVoge250RR) ? size.fps : profile.fps)
+-                            effectiveBitrate = profile.pxcVariant == .easyConnLegacy ? 6_000_000 : (profile == .fiveInch ? CfmotoProfile.bitrate(for: size.fps) : profile.bitrate)
++                            // 福特蒙迪欧：默认 30 FPS / 8 Mbps，开启自适应时可在 30/60 FPS 之间平滑切换。
++                            if profile.pxcVariant == .fordMondeo {
++                                effectiveFps = profile.adaptiveFrameRate ? 60 : max(30, min(60, size.fps > 0 ? size.fps : 30))
++                                effectiveBitrate = profile.bitrate
++                            } else {
++                                effectiveFps = profile.pxcVariant == .easyConnLegacy ? 30 : ((profile == .fiveInch || isVoge250RR) ? size.fps : profile.fps)
++                                effectiveBitrate = profile.pxcVariant == .easyConnLegacy ? 6_000_000 : (profile == .fiveInch ? CfmotoProfile.bitrate(for: size.fps) : profile.bitrate)
++                            }
+                             encoder?.invalidate()
+                             encoder = nil
+                             lastKeyframe = -.infinity
+@@ -264,7 +293,7 @@ final class CfmotoOutput {
+                         if recovered {
+                             onLog("\(profile.label)已重新握手（本机 Wi-Fi \(attemptAddress)），等待新画面")
+                             onReconnected?(attemptAddress)
+-                            if isNWT150 { requestKeyframe() }
++                            if isNWT150 || profile.pxcVariant == .fordMondeo { requestKeyframe() }
+                         }
+                         if isVoge250RR {
+                             try pumpVoge250RR(conn)
+@@ -276,7 +305,11 @@ final class CfmotoOutput {
+                         let respondsToEveryPull = profile.pxcVariant.respondsToEveryPull
+                         let usesPacedFrameReplies = usesFreshVideoRecovery
+                         let recoversStalledPull = self.recoversStalledPull
+-                        let interval = 1.0 / Double(effectiveFps)
++                        var currentAdaptiveFps = profile.adaptiveFrameRate ? 30 : effectiveFps
++                        var smoothedFrameCost = 0.010
++                        var fastFrameStreak = 0
++                        var slowFrameStreak = 0
++                        var interval = 1.0 / Double(max(1, currentAdaptiveFps))
+                         while active {
+                             try conn.checkHealth()
+                             if onNegotiatedCanvas != nil, !reportedFirstWrite, conn.hasWrittenLegacyVideo {
+@@ -316,6 +349,7 @@ final class CfmotoOutput {
+                                 nextFrame = ProcessInfo.processInfo.systemUptime + interval
+                             }
+                             guard active else { break }
++                            let frameWorkStart = ProcessInfo.processInfo.systemUptime
+                             let result = queue.sync { () -> H264EncodedFrame? in
+                                 guard active else { return nil }
+                                 let now = ProcessInfo.processInfo.systemUptime
+@@ -357,6 +391,30 @@ final class CfmotoOutput {
+                                 continue
+                             }
+                             try conn.sendH264(result.data, keyframe: result.isKeyframe)
++                            if profile.adaptiveFrameRate {
++                                let now = ProcessInfo.processInfo.systemUptime
++                                let cost = max(0, now - frameWorkStart)
++                                smoothedFrameCost = smoothedFrameCost * 0.8 + cost * 0.2
++                                let decodedAt = queue.sync { lastDecodedAt }
++                                let activeMotion = (now - decodedAt) < 0.25
++                                if activeMotion && smoothedFrameCost < 0.014 {
++                                    fastFrameStreak += 1
++                                    slowFrameStreak = 0
++                                    if currentAdaptiveFps < 60 && fastFrameStreak >= 12 {
++                                        currentAdaptiveFps = 60
++                                        interval = 1.0 / 60.0
++                                        onLog("\(profile.label)自适应帧率升至 60 FPS（单帧耗时 \(Int(smoothedFrameCost * 1000)) ms）")
++                                    }
++                                } else if !activeMotion || smoothedFrameCost > 0.022 {
++                                    slowFrameStreak += 1
++                                    fastFrameStreak = 0
++                                    if currentAdaptiveFps > 30 && slowFrameStreak >= 8 {
++                                        currentAdaptiveFps = 30
++                                        interval = 1.0 / 30.0
++                                        onLog("\(profile.label)自适应帧率回落至 30 FPS（单帧耗时 \(Int(smoothedFrameCost * 1000)) ms）")
++                                    }
++                                }
++                            }
+                             retryAttempt = 0; disconnectedSince = nil
+                             first = false
+                             if !reportedFirstWrite { reportVideoSubmitted() }
+@@ -364,7 +422,8 @@ final class CfmotoOutput {
+                     } catch {
+                         if active {
+                             if profile.discoversEasyConn && !profile.pxcVariant.respondsToEveryPull
+-                                && profile.pxcVariant != .easyConnLegacy && profile.pxcVariant != .cfmoto800MTX && !isNWT150 {
++                                && profile.pxcVariant != .easyConnLegacy && profile.pxcVariant != .cfmoto800MTX
++                                && profile.pxcVariant != .fordMondeo && !isNWT150 {
+                                 onLog("\(profile.label)输出失败：\(error.localizedDescription)")
+                                 break
+                             }
+@@ -372,7 +431,7 @@ final class CfmotoOutput {
+                             if disconnectedSince == nil { disconnectedSince = now }
+                             clearConnection(conn)
+                             conn.close()
+-                            if !isVoge250RR, let since = disconnectedSince, reconnectExpired(since: since, now: now) { break }
++                            if !isVoge250RR && profile.pxcVariant != .fordMondeo, let since = disconnectedSince, reconnectExpired(since: since, now: now) { break }
+                             let delay = retryDelays[min(retryAttempt, retryDelays.count - 1)]
+                             retryAttempt += 1
+                             if onNegotiatedCanvas != nil { onLog("\(profile.label) · 失败前阶段：\(status)") }
+@@ -752,7 +811,9 @@ final class CfmotoOutput {
+                             }
+                         } else {
+                             latest = image
+-                            pullWatchdog.recordDecodedFrame(at: ProcessInfo.processInfo.systemUptime)
++                            let decodeNow = ProcessInfo.processInfo.systemUptime
++                            lastDecodedAt = decodeNow
++                            pullWatchdog.recordDecodedFrame(at: decodeNow)
+                         }
+                     }
+                 } catch {
+@@ -818,9 +879,23 @@ final class CfmotoOutput {
+             return true
+         }
+ 
++        private func roundedCornerMask(width: Int, height: Int) -> CIImage? {
++            if let existing = roundedMask, roundedMaskSize == (width, height) { return existing }
++            guard let filter = CIFilter(name: "CIRoundedRectangleGenerator") else { return nil }
++            let radius = max(12, (CGFloat(min(width, height)) * 0.035).rounded())
++            filter.setValue(CIVector(x: 0, y: 0, z: CGFloat(width), w: CGFloat(height)), forKey: "inputExtent")
++            filter.setValue(radius, forKey: "inputRadius")
++            filter.setValue(CIColor.white, forKey: "inputColor")
++            let mask = filter.outputImage?.cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
++            roundedMask = mask
++            roundedMaskSize = (width, height)
++            return mask
++        }
++
+         private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
+             let width = encodeWidth, height = encodeHeight
+-            if CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
++            let needsRounding = profile.roundedCorners
++            if !needsRounding, CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
+             let buffer: CVPixelBuffer
+             if let existing = scaledBuffer, scaledBufferSize == (width, height) {
+                 buffer = existing
+@@ -843,8 +918,18 @@ final class CfmotoOutput {
+                 translationX: (CGFloat(width) - scaled.extent.width) / 2,
+                 y: (CGFloat(height) - scaled.extent.height) / 2))
+             let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+-            compositor.render(positioned.composited(over: CIImage(color: .black)).cropped(to: bounds),
+-                              to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
++            let black = CIImage(color: .black).cropped(to: bounds)
++            var outputImage = positioned.composited(over: black).cropped(to: bounds)
++            if needsRounding, let mask = roundedCornerMask(width: width, height: height),
++               let blend = CIFilter(name: "CIBlendWithMask") {
++                blend.setValue(outputImage, forKey: kCIInputImageKey)
++                blend.setValue(black, forKey: kCIInputBackgroundImageKey)
++                blend.setValue(mask, forKey: kCIInputMaskImageKey)
++                if let masked = blend.outputImage?.cropped(to: bounds) {
++                    outputImage = masked
++                }
++            }
++            compositor.render(outputImage, to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+             return buffer
+         }
+ 
+@@ -881,6 +966,8 @@ final class CfmotoOutput {
+             encoder = nil
+             scaledBuffer = nil
+             scaledBufferSize = (0, 0)
++            roundedMask = nil
++            roundedMaskSize = (0, 0)
+             latest = nil
+         }
+     }
+diff --git a/App/EasyConnDiscovery.swift b/App/EasyConnDiscovery.swift
+index dcc29a4..bdec5a3 100644
+--- a/App/EasyConnDiscovery.swift
++++ b/App/EasyConnDiscovery.swift
+@@ -3,21 +3,37 @@ import Darwin
+ 
+ /// New profiles only. Existing CFMOTO presets retain their fixed 10930 startup behavior.
+ final class EasyConnDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+-    struct Endpoint { let address: String; let port: UInt16; let package: String }
++    struct Endpoint: Equatable {
++        let address: String
++        let port: UInt16
++        let package: String
++        let name: String
++        init(address: String, port: UInt16, package: String, name: String = "") {
++            self.address = address
++            self.port = port
++            self.package = package
++            self.name = name
++        }
++    }
+     private let browser = NetServiceBrowser()
+     private var services: [NetService] = []
+     private var result: Endpoint?
++    private var allResults: [Endpoint] = []
+     private let completed = DispatchSemaphore(value: 0)
+     private let expected: String?
+     private let decodesVogeTXT: Bool
+-    init(expected: String?, decodesVogeTXT: Bool = false) {
++    private let collectAll: Bool
++    private let allowsMissingPackage: Bool
++    init(expected: String?, decodesVogeTXT: Bool = false, collectAll: Bool = false, allowsMissingPackage: Bool = false) {
+         self.expected = expected
+         self.decodesVogeTXT = decodesVogeTXT
++        self.collectAll = collectAll
++        self.allowsMissingPackage = allowsMissingPackage
+     }
+-    static func find(expected: String?, timeout: Double = 4, decodesVogeTXT: Bool = false) -> Endpoint? {
++    static func find(expected: String?, timeout: Double = 4, decodesVogeTXT: Bool = false, allowsMissingPackage: Bool = false) -> Endpoint? {
+         precondition(!Thread.isMainThread)
+-        let search = EasyConnDiscovery(expected: expected, decodesVogeTXT: decodesVogeTXT)
+-        DispatchQueue.main.async { search.browser.delegate = search; search.browser.searchForServices(ofType: "_EasyConn._tcp.", inDomain: "local.") }
++        let search = EasyConnDiscovery(expected: expected, decodesVogeTXT: decodesVogeTXT, collectAll: false, allowsMissingPackage: allowsMissingPackage)
++        DispatchQueue.main.async { search.browser.delegate = search; search.browser.searchForServices(ofType: "_easyconn._tcp.", inDomain: "local.") }
+         _ = search.completed.wait(timeout: .now() + timeout)
+         var endpoint: Endpoint?
+         DispatchQueue.main.sync {
+@@ -27,12 +43,27 @@ final class EasyConnDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDe
+         }
+         return endpoint
+     }
++    /// Scans the local Wi-Fi network for all `_easyconn._tcp.` head units within `timeout` seconds.
++    static func scanAll(timeout: Double = 3.0) -> [Endpoint] {
++        precondition(!Thread.isMainThread)
++        let search = EasyConnDiscovery(expected: nil, decodesVogeTXT: false, collectAll: true, allowsMissingPackage: true)
++        DispatchQueue.main.async { search.browser.delegate = search; search.browser.searchForServices(ofType: "_easyconn._tcp.", inDomain: "local.") }
++        Thread.sleep(forTimeInterval: timeout)
++        var endpoints: [Endpoint] = []
++        DispatchQueue.main.sync {
++            endpoints = search.allResults
++            search.browser.stop(); search.browser.delegate = nil
++            search.services.forEach { $0.stop(); $0.delegate = nil }
++        }
++        return endpoints
++    }
+     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+         services.append(service); service.delegate = self; service.resolve(withTimeout: 3)
+     }
+     func netServiceDidResolveAddress(_ sender: NetService) {
+-        guard result == nil, (1...65535).contains(sender.port) else { return }
++        guard (collectAll || result == nil), (1...65535).contains(sender.port) else { return }
+         let txt = sender.txtRecordData().map(NetService.dictionary(fromTXTRecord:)) ?? [:]
++        let lowerTXT = Dictionary(txt.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
+         let package: String
+         let port: UInt16
+         if decodesVogeTXT {
+@@ -44,8 +75,13 @@ final class EasyConnDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDe
+             package = advertisedPackage
+             port = fields["port"].flatMap(UInt16.init).flatMap { $0 > 0 ? $0 : nil } ?? UInt16(sender.port)
+         } else {
+-            guard let data = txt["packagename"], let value = String(data: data, encoding: .utf8), !value.isEmpty else { return }
+-            package = value
++            if let data = lowerTXT["packagename"], let value = String(data: data, encoding: .utf8), !value.isEmpty {
++                package = value
++            } else if allowsMissingPackage {
++                package = ""
++            } else {
++                return
++            }
+             port = UInt16(sender.port)
+         }
+         for data in sender.addresses ?? [] {
+@@ -58,7 +94,16 @@ final class EasyConnDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDe
+                 return String(cString: host)
+             }
+             guard let ip, !ip.hasPrefix("127."), expected == nil || expected == ip else { continue }
+-            result = Endpoint(address: ip, port: port, package: package); completed.signal(); return
++            let endpoint = Endpoint(address: ip, port: port, package: package, name: sender.name)
++            if collectAll {
++                if !allResults.contains(where: { $0.address == ip && $0.port == port }) {
++                    allResults.append(endpoint)
++                }
++            } else {
++                result = endpoint
++                completed.signal()
++                return
++            }
+         }
+     }
+ 
+diff --git a/App/Info.plist b/App/Info.plist
+index d71f102..0803f44 100644
+--- a/App/Info.plist
++++ b/App/Info.plist
+@@ -46,7 +46,12 @@
+ 		<string>_tds-carkit._tcp</string>
+ 		<string>_carplay-ctrl._tcp</string>
+ 		<string>_EasyConn._tcp</string>
++		<string>_easyconn._tcp</string>
+ 	</array>
++	<key>LSSupportsOpeningDocumentsInPlace</key>
++	<true/>
++	<key>UIFileSharingEnabled</key>
++	<true/>
+ 	<key>NSCameraUsageDescription</key>
+ 	<string>CarWithin 使用相机读取仪表的配对二维码。</string>
+ 	<key>NSLocalNetworkUsageDescription</key>
+diff --git a/App/NativeReceiver.swift b/App/NativeReceiver.swift
+index 6b8b2d1..2a973cc 100644
+--- a/App/NativeReceiver.swift
++++ b/App/NativeReceiver.swift
+@@ -350,7 +350,7 @@ final class NativeReceiver {
+                let target = configuration.cfmotoAddress.flatMap({ $0.isEmpty ? nil : $0 })
+                    ?? PxcConnection.gateway(for: configuration.address) {
+                 let run = self.generation
+-                let output = profile == .sixInch ? self.cfmoto62 : self.cfmoto5
++                let output = (profile == .sixInch || profile.pxcVariant == .fordMondeo) ? self.cfmoto62 : self.cfmoto5
+                 let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
+                     versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
+                     model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+@@ -358,7 +358,7 @@ final class NativeReceiver {
+                 output.start(localAddress: configuration.address, targetAddress: target, phone: phone, profile: profile,
+                              onState: { [weak self] in self?.onCfmotoState?($0) },
+                              onLog: { [weak self] in self?.log($0) },
+-                             requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "春风解码恢复") },
++                             requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "\(profile.label)解码恢复") },
+                              onGiveUp: { [weak self] in self?.expireInstrumentRecovery(.cfmoto, run: run) },
+                              onReconnected: { [weak self] address in self?.watchVideoAfterReconnect(.cfmoto, address: address, run: run) },
+                              onTouch: { [weak self] in self?.handleInstrumentTouch($0, run: run) },
+@@ -990,7 +990,7 @@ final class NativeReceiver {
+                         }
+                     }
+                     if let cfmoto = configuration.cfmotoProfile {
+-                        let output = cfmoto == .sixInch ? self.cfmoto62 : self.cfmoto5
++                        let output = (cfmoto == .sixInch || cfmoto.pxcVariant == .fordMondeo) ? self.cfmoto62 : self.cfmoto5
+                         output.append(data, codec: codec, keyframe: keyframe)
+                     }
+                     if configuration.eylinkProfile != nil {
+diff --git a/App/PxcConnection.swift b/App/PxcConnection.swift
+index eb7cbbf..599d3dc 100644
+--- a/App/PxcConnection.swift
++++ b/App/PxcConnection.swift
+@@ -9,7 +9,7 @@ import Foundation
+ /// 4. 10921 上仪表下发采集配置与开流请求，10920 上仪表用 114 逐帧"拉"裸 H.264。
+ final class PxcConnection: @unchecked Sendable {
+     enum Variant: Equatable {
+-        case standard, standardHeartbeat, storr500, ns150la, ns125la, ns150gx25, yilianTravel, qj600RS, ufr150vvl, easyConnLegacy, zontes150D, cfmoto800MTX, voge250RR, nwt150Pro2025
++        case standard, standardHeartbeat, storr500, ns150la, ns125la, ns150gx25, yilianTravel, qj600RS, ufr150vvl, easyConnLegacy, zontes150D, cfmoto800MTX, voge250RR, nwt150Pro2025, fordMondeo
+ 
+         var packageName: String? { self == .ns125la || usesWakeProbe ? "com.sundirohonda.app" : nil }
+         var reverseMediaPorts: (media: UInt16, video: UInt16) { self == .zontes150D ? (10711, 10710) : (10921, 10920) }
+@@ -17,7 +17,7 @@ final class PxcConnection: @unchecked Sendable {
+         var usesWakeProbe: Bool { self == .ns150la || self == .ns150gx25 }
+         var respondsToEveryPull: Bool { self == .ufr150vvl || self == .ns150la || self == .ns150gx25 || self == .zontes150D || self == .voge250RR }
+         /// 800MT-X 需要主动保活。赛 600RS 多轮在开流后约 7 秒断线，复用相同的保活流程。
+-        var sendsControlHeartbeat: Bool { self == .cfmoto800MTX || self == .qj600RS || self == .standardHeartbeat }
++        var sendsControlHeartbeat: Bool { self == .cfmoto800MTX || self == .qj600RS || self == .standardHeartbeat || self == .fordMondeo }
+     }
+ 
+     struct MediaSize: Equatable {
+@@ -54,6 +54,8 @@ final class PxcConnection: @unchecked Sendable {
+         static let heartbeatAck: UInt32 = 0x70000001
+         static let probe: UInt32 = 0x70000010
+         static let probeAck: UInt32 = 0x70000011
++        /// 福特 SYNC+ 等车机经 10922 控制通道回传的触控事件（10 字节小端），不回应答。
++        static let controlTouch: UInt32 = 0x0004_0010
+ 
+         static let configCapture: UInt16 = 16
+         /// 仪表触屏事件（cmdType 32），不回应答。
+@@ -228,7 +230,7 @@ final class PxcConnection: @unchecked Sendable {
+         let requestedExtension = body.count >= 30 ? body[body.startIndex + 29] : 0
+         let extensionFlag: UInt8?
+         switch variant {
+-        case .easyConnLegacy, .standard, .standardHeartbeat, .storr500, .nwt150Pro2025, .qj600RS, .ns150gx25, .ufr150vvl, .cfmoto800MTX, .voge250RR: extensionFlag = requestedExtension
++        case .easyConnLegacy, .standard, .standardHeartbeat, .storr500, .nwt150Pro2025, .qj600RS, .ns150gx25, .ufr150vvl, .cfmoto800MTX, .voge250RR, .fordMondeo: extensionFlag = requestedExtension
+         case .yilianTravel, .zontes150D: extensionFlag = nil
+         case .ns150la: extensionFlag = nil
+         case .ns125la: extensionFlag = requestedExtension == 0 ? nil : requestedExtension
+@@ -240,7 +242,7 @@ final class PxcConnection: @unchecked Sendable {
+             : MediaSize(width: width & ~1, height: evenHeight, fps: fps)
+         let replyEncoder: UInt32
+         switch variant {
+-        case .easyConnLegacy, .standard, .standardHeartbeat, .storr500, .nwt150Pro2025, .qj600RS, .ns150gx25, .ufr150vvl, .cfmoto800MTX: replyEncoder = encoder == 0 ? 2 : encoder
++        case .easyConnLegacy, .standard, .standardHeartbeat, .storr500, .nwt150Pro2025, .qj600RS, .ns150gx25, .ufr150vvl, .cfmoto800MTX, .fordMondeo: replyEncoder = encoder == 0 ? 2 : encoder
+         case .ns150la, .ns125la: replyEncoder = 3
+         case .zontes150D: replyEncoder = 2
+         case .yilianTravel: replyEncoder = 0
+@@ -264,7 +266,8 @@ final class PxcConnection: @unchecked Sendable {
+         if discoversEasyConn {
+             // NS150LA and NS150GX (2025) hotspots use the fixed PXC probe port without mDNS.
+             if !variant.skipsEasyConnDiscovery, let endpoint = EasyConnDiscovery.find(
+-                expected: targetIP.isEmpty ? nil : targetIP, decodesVogeTXT: variant == .voge250RR),
++                expected: targetIP.isEmpty ? nil : targetIP, decodesVogeTXT: variant == .voge250RR,
++                allowsMissingPackage: variant == .fordMondeo),
+                 variant != .nwt150Pro2025 || TailingDiscovery.isOnSameSubnet(localIP: localIP, peerIP: endpoint.address) {
+                 targetIP = endpoint.address; probePort = endpoint.port; discoveryPackage = endpoint.package
+                 log("EasyConn mDNS：\(endpoint.address):\(endpoint.port)，\(endpoint.package)")
+@@ -587,8 +590,11 @@ final class PxcConnection: @unchecked Sendable {
+             ]))
+         case Command.syncTime where variant == .cfmoto800MTX:
+             try travelClockReply(socket, request)
++        case Command.controlTouch:
++            guard instrumentTouchEnabled else { return }
++            consumeTouch(request.payload)
+         case Command.queryTime where variant == .ns125la || variant == .nwt150Pro2025
+-            || variant == .cfmoto800MTX || variant == .voge250RR:
++            || variant == .cfmoto800MTX || variant == .voge250RR || variant == .fordMondeo:
+             log("\(dashboard) 仪表请求同步时间")
+             try reply(socket, request, payload: try Self.queryTimeReply())
+         case Command.heartbeat &+ 1 where variant == .voge250RR: break
+@@ -620,7 +626,7 @@ final class PxcConnection: @unchecked Sendable {
+         default:
+             log(String(format: "\(dashboard) 控制通道未命名命令 0x%08x（%d 字节）",
+                        request.command, request.payload.count))
+-            if (variant == .ns125la || variant == .ns150gx25 || variant == .nwt150Pro2025 || variant == .qj600RS || variant == .yilianTravel || variant == .cfmoto800MTX), Self.needsGenericAck(request.command) {
++            if (variant == .ns125la || variant == .ns150gx25 || variant == .nwt150Pro2025 || variant == .qj600RS || variant == .yilianTravel || variant == .cfmoto800MTX || variant == .fordMondeo), Self.needsGenericAck(request.command) {
+                 try reply(socket, request, payload: Data())
+                 log(String(format: "\(dashboard) → 已回 0x%08x", request.command &+ 1))
+             }
+diff --git a/App/ReceiverViewController.swift b/App/ReceiverViewController.swift
+index 2f2605b..80cb23c 100644
+--- a/App/ReceiverViewController.swift
++++ b/App/ReceiverViewController.swift
+@@ -236,6 +236,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+     private let cfmotoCardStatus = UILabel()
+     private let cfmotoStatus = StatusLabel()
+     private let cfmotoAddressField = UITextField()
++    private let fordMondeoCard = UIStackView()
++    private let fordMondeoCardStatus = UILabel()
++    private let fordMondeoStatus = StatusLabel()
++    private let fordMondeoAddressField = UITextField()
++    private let fordMondeoRoundedCornersSwitch = UISwitch()
++    private let fordMondeoCompactDockSwitch = UISwitch()
++    private let fordMondeoAdaptiveFPSSwitch = UISwitch()
++    private let fordMondeoWiFiAudioSwitch = UISwitch()
++    private let dualVolumeEnabledSwitch = UISwitch()
++    private let mediaVolumeSlider = UISlider()
++    private let mediaVolumeValueLabel = UILabel()
++    private let alertVolumeSlider = UISlider()
++    private let alertVolumeValueLabel = UILabel()
++    private var scanningEasyConn = false
+     private let instrumentAutoStartSwitch = UISwitch()
+     private let connectionAutoStartSwitch = UISwitch()
+     private var instrumentAutoStartTimer: Timer?
+@@ -254,12 +268,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         switch outputMode {
+         case .cfmoto5: return .fiveInch
+         case .cfmoto62: return .sixInch
++        case .fordMondeo:
++            return .fordMondeo(roundedCorners: fordMondeoRoundedCornersSwitch.isOn,
++                               adaptiveFrameRate: fordMondeoAdaptiveFPSSwitch.isOn)
+         default: return nil
+         }
+     }
+     private func updateCfmotoStatus(_ message: String) {
+         cfmotoStatus.text = message
+         cfmotoCardStatus.text = message
++        fordMondeoStatus.text = message
++        fordMondeoCardStatus.text = message
+     }
+     private let eylinkCard = UIStackView()
+     private let eylinkCardStatus = UILabel()
+@@ -405,10 +424,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         case cfmoto450MT = 64, cfmoto450NK = 65, cfmoto675NK = 66, cfmoto800NKAdvanced = 67
+         case wuyangNWF150 = 68, storr500 = 69, vogeDS625X = 70
+         case nwt150Compatible = 71, wuyangNWZ150 = 72
++        case fordMondeo = 73
+         case carLinkDirect = 201
+         case declaredProtocol = 202
+         // Display order is independent of the persisted raw values above.
+-        static let menuOrder: [Self] = [.browser, .carLife, .carLinkDirect, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .tailingSeven, .zeeho, .zeehoAE5i, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .zeehoAE6, .zeehoAE3, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto800MTX, .cfmoto450MT, .cfmoto450NK, .cfmoto675NK, .cfmoto800NKAdvanced, .cfmoto675SRR, .shouqu, .shouqu5, .shouqu5JPEG, .shouqu62, .ns150la, .sundiroNS125LA, .ns150gx25, .wuyangNWG150, .wuyangNWZ150, .nwt150Pro2025, .nwt150Compatible, .wuyangNWF150, .storr500, .zongshenRT150E, .ufr150vvl, .zxmoto820r, .zxmoto25, .zxmoto26, .benelli552X2024, .benelli552X2024Test2, .benelli552X2025, .benelli552X2026, .benelliTRK, .vogeDS625X, .vogeDS800X, .zontes150D, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .moriniXCape1200, .kove450Rally, .kove800X, .kove650, .qjSaisai450, .qjSaisai600RS, .cfmoto500SR, .vogeSR150C, .voge250RR, .kove800XEasyConn, .kove800XTravel24, .kove450R, .kove450RR, .kove450RRHighPerf, .kove450RRManIsland2, .kove800XHard]
++        static let menuOrder: [Self] = [.fordMondeo, .browser, .carLife, .carLinkDirect, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .tailingSeven, .zeeho, .zeehoAE5i, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .zeehoAE6, .zeehoAE3, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto800MTX, .cfmoto450MT, .cfmoto450NK, .cfmoto675NK, .cfmoto800NKAdvanced, .cfmoto675SRR, .shouqu, .shouqu5, .shouqu5JPEG, .shouqu62, .ns150la, .sundiroNS125LA, .ns150gx25, .wuyangNWG150, .wuyangNWZ150, .nwt150Pro2025, .nwt150Compatible, .wuyangNWF150, .storr500, .zongshenRT150E, .ufr150vvl, .zxmoto820r, .zxmoto25, .zxmoto26, .benelli552X2024, .benelli552X2024Test2, .benelli552X2025, .benelli552X2026, .benelliTRK, .vogeDS625X, .vogeDS800X, .zontes150D, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .moriniXCape1200, .kove450Rally, .kove800X, .kove650, .qjSaisai450, .qjSaisai600RS, .cfmoto500SR, .vogeSR150C, .voge250RR, .kove800XEasyConn, .kove800XTravel24, .kove450R, .kove450RR, .kove450RRHighPerf, .kove450RRManIsland2, .kove800XHard]
+         var menuIndex: Int { Self.menuOrder.firstIndex(of: self)! }
+         var isZXMoto: Bool { self == .zxmoto25 || self == .zxmoto26 }
+         var zxmotoPresetAddress: String? {
+@@ -440,6 +460,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+             case .zeehoSEPlus: return CWL("极核 SE+ 5/5.5 寸")
+             case .qjSaisai450: return CWL("钱江 赛 450 / 骁 650") + CWL("（实验）")
+             case .zeehoAE2: return CWL("极核 AE2 Pro 5 寸")
++            case .fordMondeo: return "福特蒙迪欧（无线亿联）"
+             case .cfmoto5: return CWL("春风 5 寸")
+             case .cfmoto62: return CWL("春风 6.2 寸")
+             case .zxmoto820r: return CWL("张雪 820R")
+@@ -523,7 +544,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+             default: return nil
+             }
+         }
+-        var cfmoto: Bool { self == .cfmoto5 || self == .cfmoto62 }
++        var cfmoto: Bool { self == .cfmoto5 || self == .cfmoto62 || self == .fordMondeo }
+         var eylink: Bool { self == .zxmoto820r }
+         var isTailing: Bool { self == .tailing || self == .tailingSeven || self == .declaredProtocol }
+         var usesInstrumentWiFi: Bool { motorcycleProfile != nil || cfmoto || eylink || isTailing || isZXMoto || zeehoProfile != nil || ninebotMode != nil }
+@@ -582,7 +603,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+     /// 仪表自己出画面时，本机预览只是额外负担：离开 App 后暂停解码，也不再开画中画。
+     private var pausesLocalPreviewWhenInactive: Bool { outputMode == .zeehoSEPlus || outputMode == .zeehoAE4i || outputMode == .zeehoAE5i || outputMode == .zeehoAE6 || outputMode == .zeehoAE3 }
+     /// NS125LA 实车上，关闭音频能力时 iPhone 没有请求视频流。
+-    private var audioRequiredForInstrument: Bool { outputMode == .sundiroNS125LA || outputMode == .zongshenRT150E || outputMode == .ufr150vvl || outputMode.motorcycleProfile?.pxcProfile.pxcVariant == .easyConnLegacy }
++    private var audioRequiredForInstrument: Bool {
++        outputMode == .sundiroNS125LA || outputMode == .zongshenRT150E || outputMode == .ufr150vvl
++            || outputMode.motorcycleProfile?.pxcProfile.pxcVariant == .easyConnLegacy
++            || (outputMode == .fordMondeo && (CarPlayAudioGain.shared.isDualVolumeEnabled || fordMondeoWiFiAudioSwitch.isOn))
++    }
+     private var carLinkHandoff: CarLinkPreparedNetwork?
+     private let carLinkHeadUnitAddressField = UITextField()
+     private weak var carLinkPairingAlert: UIAlertController?
+@@ -1017,6 +1042,27 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         cfmotoSettings.addAction(UIAction { [weak self] _ in self?.revealSettings(output: true) }, for: .touchUpInside)
+         cfmotoCard.addArrangedSubview(cfmotoSettings)
+         stack.addArrangedSubview(cfmotoCard)
++
++        configureConnectionCard(fordMondeoCard, title: "福特蒙迪欧 · 无线亿联", symbol: "car.fill", color: .systemBlue,
++            instructions: "连接车机热点（默认 192.168.43.1），打开原厂亿联后启动 CarPlay。支持 1920×720@30/60FPS、8 Mbps、圆角与紧凑 Dock、触控回传及媒体/导航双音量独立调节。", status: fordMondeoCardStatus)
++        let fordActions = UIStackView()
++        fordActions.axis = .horizontal
++        fordActions.distribution = .fillEqually
++        fordActions.spacing = 10
++        let fordSettingsBtn = UIButton(type: .system)
++        fordSettingsBtn.configuration = .tinted()
++        fordSettingsBtn.configuration?.title = CWL("连接设置")
++        fordSettingsBtn.addAction(UIAction { [weak self] _ in self?.revealSettings(output: true) }, for: .touchUpInside)
++        let fordSoundBtn = UIButton(type: .system)
++        fordSoundBtn.configuration = .tinted()
++        fordSoundBtn.configuration?.image = UIImage(systemName: "slider.horizontal.3")
++        fordSoundBtn.configuration?.imagePadding = 6
++        fordSoundBtn.configuration?.title = "双音量调节"
++        fordSoundBtn.addAction(UIAction { [weak self] _ in self?.openSoundSettings() }, for: .touchUpInside)
++        fordActions.addArrangedSubview(fordSettingsBtn)
++        fordActions.addArrangedSubview(fordSoundBtn)
++        fordMondeoCard.addArrangedSubview(fordActions)
++        stack.addArrangedSubview(fordMondeoCard)
+         motorcycleCardInstructions = configureConnectionCard(motorcycleCard, title: CWL("摩托车仪表连接"), symbol: "scooter", color: .systemTeal,
+             instructions: CWL("加入仪表 Wi-Fi 后启动 CarPlay。车型说明和连接参数可在输出设置中查看。"), status: motorcycleCardStatus)
+         let motorcycleSettings = UIButton(type: .system)
+@@ -1565,7 +1611,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+                                fps: 30, codec: .h264, iconWidthMM: icon)
+         }
+         if let cfmoto = cfmotoProfile {
+-            let icon = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
++            let selectedIcon = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
++            let icon = (outputMode == .fordMondeo && fordMondeoCompactDockSwitch.isOn) ? 320 : selectedIcon
+             // 按偶数对齐：H.264 4:2:0 不接受 515 这样的奇数高度。
+             return DisplayPlan(width: cfmoto.encodeWidth, height: cfmoto.encodeHeight,
+                                fps: cfmoto.sourceFPS, codec: .h264, iconWidthMM: icon)
+@@ -1850,9 +1897,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         }
+         motorcycleCard.isHidden = !showsLocalOutput || outputMode.motorcycleProfile == nil
+         vogeTestPatternButton.isHidden = outputMode != .voge250RR || modeControl.selectedSegmentIndex != 1
+-        cfmotoCard.isHidden = !showsLocalOutput || !outputMode.cfmoto
++        cfmotoCard.isHidden = !showsLocalOutput || !(outputMode == .cfmoto5 || outputMode == .cfmoto62)
++        fordMondeoCard.isHidden = !showsLocalOutput || outputMode != .fordMondeo
+         if !running {
+-            updateCfmotoStatus("等待启动 CarPlay · 仪表 IP：\(cfmotoAddressField.text?.isEmpty == false ? cfmotoAddressField.text! : "自动取网关")")
++            if outputMode == .fordMondeo {
++                let ipText = fordMondeoAddressField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++                let displayIP = ipText.isEmpty ? "192.168.43.1（自动发现）" : ipText
++                updateCfmotoStatus("等待启动 CarPlay · 车机 IP：\(displayIP) · 媒体 \(CarPlayAudioGain.shared.mediaPercent)% / 导航 \(CarPlayAudioGain.shared.alertPercent)%")
++            } else {
++                updateCfmotoStatus("等待启动 CarPlay · 仪表 IP：\(cfmotoAddressField.text?.isEmpty == false ? cfmotoAddressField.text! : "自动取网关")")
++            }
+         }
+         eylinkCard.isHidden = !showsLocalOutput || !outputMode.eylink
+         if !running {
+@@ -1931,7 +1985,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         config.viewArea = DisplayViewArea.load(output: outputMode.rawValue, instrument: motoplaySettingsKey)
+         config.browserPerformance = selectedPerformance
+         config.showTouches = showTouchesSwitch.isOn
+-        config.instrumentTouchEnabled = supportsInstrumentTouch && instrumentTouchSwitch.isOn && !browserMapSwitch.isOn
++        config.instrumentTouchEnabled = supportsInstrumentTouch && (outputMode == .fordMondeo || instrumentTouchSwitch.isOn) && !browserMapSwitch.isOn
+         if carButtonSwitch.isOn {
+             config.oemIconPNG = customVehicleIcon ?? Self.carButtonIcon
+             config.oemIconLabel = String((nameField.text ?? "").prefix(12)).isEmpty ? "CarWithin" : String((nameField.text ?? "").prefix(12))
+@@ -1940,7 +1994,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+             : followsCarScreen ? (screen.map { CWL("车机屏幕 {1}", [String(describing: $0.title)]) } ?? CWL("尚无车机屏幕，用固定分辨率")) : CWL("固定尺寸")
+         log(CWL("画面计划：{1}×{2} @ {3} FPS {4}（{5}{6}）", [String(describing: plan.width), String(describing: plan.height), String(describing: plan.fps), String(describing: plan.codec.displayName), String(describing: source), String(describing: lightLevel > 0 ? CWL("，减轻档 {1}", [String(describing: lightLevel)]) : "")]))
+         config.externalMapEnabled = browserMapSwitch.isOn && (outputMode != .browser || config.videoOutputPort != nil)
+-        config.browserAudio = soundOutput == .browser && config.videoOutputPort != nil && outputMode == .browser
++        let mondeoWiFiAudio = outputMode == .fordMondeo && fordMondeoWiFiAudioSwitch.isOn
++        if mondeoWiFiAudio && config.videoOutputPort == nil {
++            config.videoOutputPort = UInt16((videoOutputPortField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)) ?? 9888
++        }
++        config.browserAudio = (soundOutput == .browser && config.videoOutputPort != nil && outputMode == .browser) || (mondeoWiFiAudio && config.videoOutputPort != nil)
+         if outputMode == .airPlay, config.videoOutputPort != nil { config.airPlayStreamID = UUID() }
+         if let profile = outputMode.zeehoProfile {
+             config.zeehoHandlebarInput = outputMode == .zeehoAE6
+@@ -1963,7 +2021,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+             config.motorcycleBluetoothID = UserDefaults.standard.string(forKey: motorcycleBluetoothKey).flatMap(UUID.init(uuidString:))
+         }
+         if let profile = cfmotoProfile {
+-            config.cfmotoAddress = (cfmotoAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++            if outputMode == .fordMondeo {
++                let typed = (fordMondeoAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++                config.cfmotoAddress = typed.isEmpty ? "192.168.43.1" : typed
++            } else {
++                config.cfmotoAddress = (cfmotoAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++            }
+             config.cfmotoProfile = profile
+         }
+         if let profile = eylinkProfile {
+@@ -2285,6 +2348,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+                 identity = try AccessoryIdentityStore.importFromDocuments()
+                 log(CWL("MFi 身份验证通过并已保存到本机 Keychain"))
+                 saveIdentityImportResult(CWL("success: MFi 身份已验证并保存到 Keychain"))
++            } else if let imported = try? AccessoryIdentityStore.importFromDocuments() {
++                identity = imported
++                log(CWL("已自动从 Documents/IdentityImport 导入 MFi 身份并保存到 Keychain"))
++                saveIdentityImportResult(CWL("success: MFi 身份已验证并保存到 Keychain"))
+             } else if let keychainIdentity = try? AccessoryIdentityStore.load() {
+                 identity = keychainIdentity
+                 log(CWL("已从 Keychain 载入 MFi 身份，ECDSA 自检通过"))
+@@ -2905,7 +2972,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         case .ninebot, .ninebotSeven, .ninebot43: field = activeNinebotAddressField
+         case .shouqu: field = motorcycleAddressField
+         case _ where easyConn != nil: field = motorcycleAddressField
+-        default: field = outputMode.cfmoto ? cfmotoAddressField : activeZeehoAddressField
++        default: field = outputMode == .fordMondeo ? fordMondeoAddressField : (outputMode.cfmoto ? cfmotoAddressField : activeZeehoAddressField)
+         }
+         let typed = importedVehicle?.address ?? field.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+         let targets: [String]
+@@ -3059,6 +3126,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         zeehoAE4iBitrateControl.isEnabled = value
+         zeehoAE4iEncodeProfileControl.isEnabled = value
+         cfmotoAddressField.isEnabled = value
++        fordMondeoAddressField.isEnabled = value
++        fordMondeoRoundedCornersSwitch.isEnabled = value
++        fordMondeoCompactDockSwitch.isEnabled = value
++        fordMondeoAdaptiveFPSSwitch.isEnabled = value
++        fordMondeoWiFiAudioSwitch.isEnabled = value
+         eylinkAddressField.isEnabled = value
+         ninebotAddressField.isEnabled = value
+         ninebot43AddressField.isEnabled = value
+@@ -3496,6 +3568,32 @@ extension ReceiverViewController {
+         cfmotoAddressField.text = defaults.string(forKey: "cfmotoAddress") ?? "192.168.0.1"
+         cfmotoAddressField.keyboardType = .decimalPad
+         cfmotoAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
++
++        fordMondeoAddressField.text = defaults.string(forKey: "fordMondeoAddress") ?? "192.168.43.1"
++        fordMondeoAddressField.keyboardType = .decimalPad
++        fordMondeoAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
++
++        fordMondeoRoundedCornersSwitch.isOn = defaults.object(forKey: "fordMondeoRoundedCorners") as? Bool ?? true
++        fordMondeoRoundedCornersSwitch.addTarget(self, action: #selector(saveFordMondeoSettings), for: .valueChanged)
++
++        fordMondeoCompactDockSwitch.isOn = defaults.object(forKey: "fordMondeoCompactDock") as? Bool ?? true
++        fordMondeoCompactDockSwitch.addTarget(self, action: #selector(saveFordMondeoSettings), for: .valueChanged)
++
++        fordMondeoAdaptiveFPSSwitch.isOn = defaults.object(forKey: "fordMondeoAdaptiveFPS") as? Bool ?? true
++        fordMondeoAdaptiveFPSSwitch.addTarget(self, action: #selector(saveFordMondeoSettings), for: .valueChanged)
++
++        fordMondeoWiFiAudioSwitch.isOn = defaults.object(forKey: "fordMondeoWiFiAudio") as? Bool ?? false
++        fordMondeoWiFiAudioSwitch.addTarget(self, action: #selector(saveFordMondeoSettings), for: .valueChanged)
++
++        dualVolumeEnabledSwitch.isOn = CarPlayAudioGain.shared.isDualVolumeEnabled
++        dualVolumeEnabledSwitch.addTarget(self, action: #selector(dualVolumeToggleChanged), for: .valueChanged)
++
++        configureGainSlider(mediaVolumeSlider, valueLabel: mediaVolumeValueLabel,
++                            percent: CarPlayAudioGain.shared.mediaPercent,
++                            action: #selector(mediaVolumeSliderChanged))
++        configureGainSlider(alertVolumeSlider, valueLabel: alertVolumeValueLabel,
++                            percent: CarPlayAudioGain.shared.alertPercent,
++                            action: #selector(alertVolumeSliderChanged))
+         ninebotAddressField.text = defaults.string(forKey: "ninebotAddress") ?? "192.168.1.1"
+         ninebotAddressField.keyboardType = .decimalPad
+         ninebotAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
+@@ -3549,7 +3647,7 @@ extension ReceiverViewController {
+         }
+         nameField.addTarget(self, action: #selector(receiverNameChanged), for: .editingDidEnd)
+         channelField.keyboardType = .numberPad
+-        [nameField, ipField, ssidField, passwordField, channelField, carLifeAddressField, carLinkHeadUnitAddressField, tailingAddressField, tailingSevenAddressField, zxmotoAddressField, zxmotoPortField, ninebotAddressField, ninebot43AddressField, zeehoAddressField, zeehoSEPlusAddressField, qjZeehoAddressField, cfmotoAddressField, motorcycleAddressField, eryaVideoPortField, eryaControlPortField, eylinkAddressField, videoOutputPortField, secureVideoOutputPortField, httpsDomainField, httpsTokenField].forEach {
++        [nameField, ipField, ssidField, passwordField, channelField, carLifeAddressField, carLinkHeadUnitAddressField, tailingAddressField, tailingSevenAddressField, zxmotoAddressField, zxmotoPortField, ninebotAddressField, ninebot43AddressField, zeehoAddressField, zeehoSEPlusAddressField, qjZeehoAddressField, cfmotoAddressField, fordMondeoAddressField, motorcycleAddressField, eryaVideoPortField, eryaControlPortField, eylinkAddressField, videoOutputPortField, secureVideoOutputPortField, httpsDomainField, httpsTokenField].forEach {
+             $0.returnKeyType = .done
+             $0.addTarget($0, action: #selector(UIResponder.resignFirstResponder), for: .editingDidEndOnExit)
+             if $0.inputAccessoryView == nil {
+@@ -3573,6 +3671,7 @@ extension ReceiverViewController {
+         UserDefaults.standard.set(zeehoSEPlusAddressField.text ?? "", forKey: "zeehoSEPlusAddress")
+         UserDefaults.standard.set(qjZeehoAddressField.text ?? "", forKey: "qjZeehoAddress")
+         UserDefaults.standard.set(cfmotoAddressField.text ?? "", forKey: "cfmotoAddress")
++        UserDefaults.standard.set(fordMondeoAddressField.text ?? "", forKey: "fordMondeoAddress")
+         UserDefaults.standard.set(eylinkAddressField.text ?? "", forKey: "eylinkAddress")
+         UserDefaults.standard.set(ninebotAddressField.text ?? "", forKey: "ninebotAddress")
+         UserDefaults.standard.set(ninebot43AddressField.text ?? "", forKey: "ninebot43Address")
+@@ -4243,6 +4342,11 @@ extension ReceiverViewController {
+                     .control(CWL("锁屏与后台继续运行"), icon: ("lock.fill", .systemPurple), keepAliveSwitch),
+                     .control(CWL("画中画开启时机"), icon: ("pip.fill", .systemIndigo), pictureInPictureTiming)
+                 ]),
++                SettingsSection("MFi 身份文件", footer: "将 certificate.p7b、leaf.cer、private.x963 放入「文件 → 我的 iPhone → CarWithin → IdentityImport」后点此导入。", [
++                    .action("导入 MFi 身份（Documents/IdentityImport）", icon: ("key.fill", .systemYellow), detail: { [unowned self] in
++                        self.identity == nil ? "未导入" : "已就绪"
++                    }) { [unowned self] in self.importMFiIdentityFromSettings() }
++                ]),
+                 SettingsSection(CWL("支持"), [
+                     .externalLink(CWL("关注作者"), icon: ("heart.fill", .systemRed), detail: CWL("抖音")) {
+                         UIApplication.shared.open(Self.authorURL)
+@@ -4286,6 +4390,19 @@ extension ReceiverViewController {
+                     SettingsSection(CWL("图标"), [.control(CWL("CarPlay 图标大小"), icon: ("square.grid.2x2.fill", .systemPurple), sizeControl)])] + instrumentTouchSections
+             }
+             if let cfmoto = cfmotoProfile {
++                if outputMode == .fordMondeo {
++                    let fpsDesc = fordMondeoAdaptiveFPSSwitch.isOn ? "30/60 FPS 自适应" : "30 FPS"
++                    return [
++                        SettingsSection("福特蒙迪欧画面预设", footer: "默认 1920×720@30fps、8 Mbps，实际输出尺寸支持与车机协商。修改后在下次启动 CarPlay 时生效。", [
++                            .info("默认预设", "1920×720 · 8 Mbps · \(fpsDesc)"),
++                            .control("自适应帧率（30/60 FPS）", icon: ("speedometer", .systemBlue), fordMondeoAdaptiveFPSSwitch),
++                            .control("画面圆角", icon: ("rectangle.roundedtop", .systemIndigo), fordMondeoRoundedCornersSwitch),
++                            .control("Dock 布局紧凑", icon: ("dock.rectangle", .systemTeal), fordMondeoCompactDockSwitch)
++                        ]),
++                        viewAreaSection(),
++                        SettingsSection(CWL("图标"), [.control(CWL("CarPlay 图标大小"), icon: ("square.grid.2x2.fill", .systemPurple), iconSizeControl)])
++                    ] + instrumentTouchSections
++                }
+                 let name = outputMode == .cfmoto5 ? CWL("春风 5 寸") : CWL("春风 6.2 寸")
+                 return [
+                     SettingsSection(name, [.info(CWL("仪表画面"), "\(cfmoto.width)×\(cfmoto.height) · H.264 · PXC(TCP) · \(cfmoto.fps) FPS")]),
+@@ -4490,13 +4607,41 @@ extension ReceiverViewController {
+ 
+     fileprivate func soundPage() -> SettingsPageController {
+         page(CWL("声音")) { [unowned self] in
++            let dualVolumeSection = SettingsSection(
++                "双音量独立调节（0–200%）",
++                footer: "基于 CarPlay 内部 media 与 alert 两路音频流分开增益处理，100% 为原始音量，拖动滑杆立即生效并持久化保存；通话和 Siri 音量不受影响。",
++                [
++                    .control("启用双音量独立调节", icon: ("slider.horizontal.3", .systemOrange), dualVolumeEnabledSwitch),
++                    .view(makeGainSliderRow(title: "媒体音量", symbol: "music.note", slider: mediaVolumeSlider, valueLabel: mediaVolumeValueLabel)),
++                    .view(makeGainSliderRow(title: "导航提示音量", symbol: "location.north.fill", slider: alertVolumeSlider, valueLabel: alertVolumeValueLabel)),
++                    .action("恢复默认音量（100%）", icon: ("arrow.counterclockwise", .systemGray)) { [unowned self] in
++                        CarPlayAudioGain.shared.resetDefaults()
++                        self.mediaVolumeSlider.value = 100
++                        self.alertVolumeSlider.value = 100
++                        self.mediaVolumeValueLabel.text = "100%"
++                        self.alertVolumeValueLabel.text = "100%"
++                        self.reloadVisibleSettings()
++                    }
++                ]
++            )
+             guard outputMode == .browser else {
+                 let phone = SoundOutput.phone
+-                return [SettingsSection(footer: phone.explanation + " 停止 CarPlay 后普通音乐仍无声时，先在这里或控制中心选中耳机，并检查媒体音量。", [
+-                    .info(CWL("声音输出"), CWL("由 iPhone 输出")),
+-                    .info("当前声音路由", audioRouteDescription),
+-                    .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
+-                ])]
++                var sections: [SettingsSection] = [
++                    dualVolumeSection,
++                    SettingsSection(footer: phone.explanation + " 通话中断结束后将自动恢复播放。停止 CarPlay 后普通音乐仍无声时，先在这里或控制中心选中耳机。", [
++                        .info(CWL("声音输出"), CWL("由 iPhone / 蓝牙输出")),
++                        .info("当前声音路由", audioRouteDescription),
++                        .control("选择耳机或扬声器", icon: ("headphones", .systemOrange), audioRoutePicker)
++                    ])
++                ]
++                if outputMode == .fordMondeo {
++                    sections.append(SettingsSection(
++                        "Wi-Fi 音频输出（实验）",
++                        footer: "开启后同时经局域网端口（默认 9888）转发 CarPlay 伴音流，通话和 Siri 仍留在 iPhone。修改需重启 CarPlay 生效。",
++                        [.control("随 Wi-Fi 转发伴音（实验）", icon: ("wifi", .systemBlue), fordMondeoWiFiAudioSwitch)]
++                    ))
++                }
++                return sections
+             }
+             let choices = SoundOutput.allCases.filter { output in
+                 switch output {
+@@ -4522,7 +4667,7 @@ extension ReceiverViewController {
+             let footer = videoOutputSwitch.isOn
+                 ? CWL("更改在下次启动 CarPlay 时生效。使用 Wi-Fi 伴音时，通话和 Siri 留在 iPhone。")
+                 : CWL("打开局域网接收页后可使用 Wi-Fi 伴音。更改在下次启动 CarPlay 时生效。")
+-            return [SettingsSection(footer: footer, rows)]
++            return [dualVolumeSection, SettingsSection(footer: footer, rows)]
+         }
+     }
+ 
+@@ -5229,6 +5374,14 @@ extension ReceiverViewController {
+                 return [SettingsSection(name, footer: CWL("先打开仪表互联页面，让 iPhone 加入仪表 Wi-Fi，再启动 CarPlay。"), rows)]
+             }
+             return [SettingsSection(name, footer: CWL("先在 CarWithin 点“启动本机 CarPlay”。若仪表没出画，保持 CarWithin 运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。声音由 iPhone 或蓝牙输出。"), rows)]
++        case .fordMondeo:
++            return [SettingsSection("福特蒙迪欧（无线亿联 EasyConn/PXC）", footer: "TCP 10920/10921/10922，探测端口 10930，支持 mDNS _easyconn._tcp 自动发现。默认车机 IP 为 192.168.43.1，可扫描局域网或手填 IP。", [
++                .field("车机 IP 地址", fordMondeoAddressField, placeholder: "192.168.43.1"),
++                .action(scanningEasyConn ? "正在扫描 _easyconn._tcp…" : "扫描局域网亿联车机 IP", icon: ("dot.radiowaves.left.and.right", .systemBlue)) { [unowned self] in
++                    self.scanEasyConnHeadUnits()
++                },
++                .note(fordMondeoStatus)
++            ] + instrumentQRRows())]
+         case .cfmoto5, .cfmoto62:
+             return [SettingsSection(headUnitOutput.selectedTitle, footer: "iPhone 加入春风仪表 Wi-Fi 并开启仪表投屏，TCP 10920/10921/10922，探测 10930。留空 IP 时尝试同网段 .1，失败请填写实际仪表 IP。", [
+                 .field(CWL("仪表 IP 地址"), cfmotoAddressField, placeholder: "留空尝试 .1"),
+@@ -6188,3 +6341,136 @@ private final class InstrumentQRScannerViewController: UIViewController, DataSca
+     }
+ }
+ #endif
++
++
++// MARK: - 福特蒙迪欧 & 双音量控制扩展
++
++extension ReceiverViewController {
++    fileprivate func configureGainSlider(_ slider: UISlider, valueLabel: UILabel, percent: Int, action: Selector) {
++        slider.minimumValue = 0
++        slider.maximumValue = 200
++        slider.value = Float(percent)
++        slider.isContinuous = true
++        slider.addTarget(self, action: action, for: .valueChanged)
++        valueLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
++        valueLabel.textColor = .secondaryLabel
++        valueLabel.textAlignment = .right
++        valueLabel.text = "\(percent)%"
++        valueLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
++    }
++
++    fileprivate func makeGainSliderRow(title: String, symbol: String, slider: UISlider, valueLabel: UILabel) -> UIView {
++        let iconView = UIImageView(image: UIImage(systemName: symbol))
++        iconView.tintColor = .systemOrange
++        iconView.contentMode = .scaleAspectFit
++        iconView.widthAnchor.constraint(equalToConstant: 20).isActive = true
++
++        let titleLabel = UILabel()
++        titleLabel.text = title
++        titleLabel.font = .preferredFont(forTextStyle: .body)
++
++        let header = UIStackView(arrangedSubviews: [iconView, titleLabel, UIView(), valueLabel])
++        header.axis = .horizontal
++        header.alignment = .center
++        header.spacing = 8
++
++        let container = UIStackView(arrangedSubviews: [header, slider])
++        container.axis = .vertical
++        container.spacing = 6
++        return container
++    }
++
++    @objc fileprivate func mediaVolumeSliderChanged() {
++        let percent = Int(mediaVolumeSlider.value.rounded())
++        mediaVolumeValueLabel.text = "\(percent)%"
++        CarPlayAudioGain.shared.mediaPercent = percent
++        if !running && outputMode == .fordMondeo { refreshVideoOutputSummary() }
++    }
++
++    @objc fileprivate func alertVolumeSliderChanged() {
++        let percent = Int(alertVolumeSlider.value.rounded())
++        alertVolumeValueLabel.text = "\(percent)%"
++        CarPlayAudioGain.shared.alertPercent = percent
++        if !running && outputMode == .fordMondeo { refreshVideoOutputSummary() }
++    }
++
++    @objc fileprivate func dualVolumeToggleChanged() {
++        CarPlayAudioGain.shared.isDualVolumeEnabled = dualVolumeEnabledSwitch.isOn
++        reloadVisibleSettings()
++    }
++
++    @objc fileprivate func saveFordMondeoSettings() {
++        let defaults = UserDefaults.standard
++        defaults.set(fordMondeoRoundedCornersSwitch.isOn, forKey: "fordMondeoRoundedCorners")
++        defaults.set(fordMondeoCompactDockSwitch.isOn, forKey: "fordMondeoCompactDock")
++        defaults.set(fordMondeoAdaptiveFPSSwitch.isOn, forKey: "fordMondeoAdaptiveFPS")
++        defaults.set(fordMondeoWiFiAudioSwitch.isOn, forKey: "fordMondeoWiFiAudio")
++        reloadVisibleSettings()
++    }
++
++    fileprivate func openSoundSettings() {
++        let nav = UINavigationController(rootViewController: soundPage())
++        nav.modalPresentationStyle = .pageSheet
++        let close = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak nav] _ in
++            nav?.dismiss(animated: true)
++        })
++        nav.topViewController?.navigationItem.rightBarButtonItem = close
++        present(nav, animated: true)
++    }
++
++    fileprivate func scanEasyConnHeadUnits() {
++        guard !scanningEasyConn else { return }
++        scanningEasyConn = true
++        reloadVisibleSettings()
++        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
++            let endpoints = EasyConnDiscovery.scanAll(timeout: 3.0)
++            DispatchQueue.main.async {
++                guard let self else { return }
++                self.scanningEasyConn = false
++                self.reloadVisibleSettings()
++                if endpoints.isEmpty {
++                    self.alert("未发现 EasyConn 车机", "未在当前 Wi-Fi 扫描到 _easyconn._tcp 服务。请确认已连接车机热点，或直接使用默认 IP 192.168.43.1。")
++                    return
++                }
++                if endpoints.count == 1, let first = endpoints.first {
++                    self.fordMondeoAddressField.text = first.address
++                    UserDefaults.standard.set(first.address, forKey: "fordMondeoAddress")
++                    self.updateCfmotoStatus("已发现车机：\(first.name.isEmpty ? first.address : first.name)（\(first.address):\(first.port)）")
++                    self.reloadVisibleSettings()
++                    return
++                }
++                let sheet = UIAlertController(title: "选择扫描到的亿联车机", message: nil, preferredStyle: .actionSheet)
++                for ep in endpoints {
++                    let label = ep.name.isEmpty ? "\(ep.address):\(ep.port)" : "\(ep.name)（\(ep.address):\(ep.port)）"
++                    sheet.addAction(UIAlertAction(title: label, style: .default) { _ in
++                        self.fordMondeoAddressField.text = ep.address
++                        UserDefaults.standard.set(ep.address, forKey: "fordMondeoAddress")
++                        self.updateCfmotoStatus("已选择车机 IP：\(ep.address)")
++                        self.reloadVisibleSettings()
++                    })
++                }
++                sheet.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
++                if let presenter = self.settingsNavigation ?? self.presentedViewController {
++                    sheet.popoverPresentationController?.sourceView = presenter.view
++                    presenter.present(sheet, animated: true)
++                } else {
++                    self.present(sheet, animated: true)
++                }
++            }
++        }
++    }
++
++    fileprivate func importMFiIdentityFromSettings() {
++        do {
++            identity = try AccessoryIdentityStore.importFromDocuments()
++            startButton.isEnabled = true
++            statusLabel.text = CWL("可以开始连接")
++            saveIdentityImportResult(CWL("success: MFi 身份已验证并保存到 Keychain"))
++            log(CWL("MFi 身份验证通过并已保存到本机 Keychain"))
++            reloadVisibleSettings()
++            alert("导入成功", "MFi 身份已验证并安全写入本机 Keychain，临时文件已自动清理。")
++        } catch {
++            alert("未能导入 MFi 身份", "请先通过 iPhone「文件」App 将 certificate.p7b、leaf.cer、private.x963 放入「我的 iPhone → CarWithin → IdentityImport」目录后重试。\n\n详细错误：\(error.localizedDescription)")
++        }
++    }
++}
+diff --git a/MONDEO-BUILD-GUIDE.md b/MONDEO-BUILD-GUIDE.md
+new file mode 100644
+index 0000000..a15d54e
+--- /dev/null
++++ b/MONDEO-BUILD-GUIDE.md
+@@ -0,0 +1,42 @@
++# CarWithin 福特蒙迪欧（2022 豪华版无线亿联）定制版构建与使用指南
++
++本项目基于开源 [xmz28/CarWithin](https://github.com/xmz28/CarWithin)（AGPL-3.0-only）二次开发，针对 **2022 福特蒙迪欧豪华版（原厂无线亿联 EasyConn / PXC）** 定制，最低支持 **iOS 16.0+**，编译产出未签名 IPA，可使用全能签等侧载工具签名安装。
++
++## 已实现功能清单
++
++1. **福特无线亿联输出（EasyConn / PXC）**：TCP `10920`（视频）/ `10921`（媒体）/ `10922`（控制），探测端口 `10930`，支持 mDNS `_easyconn._tcp` 自动发现与局域网一键扫描；默认车机 IP `192.168.43.1`，支持手填与保存；同时兼容媒体通道（`cmdType 32`）与控制通道（`0x40010`）触控回传。
++2. **蒙迪欧画面预设**：默认 `1920×720@30fps`、`8 Mbps`，支持车机协商实际分辨率；内置「画面圆角」开关与「Dock 布局紧凑」开关（自动声明紧凑物理尺寸）。
++3. **媒体与导航双音量独立调节（核心）**：基于 CarPlay 内部 `media`（媒体）与 `alert`（导航提示）两路音频流分别做实时 Float32 PCM 增益处理（`0%–200%`，`100%` 为原始无损直通，超过 `100%` 自动启用软限幅防爆音），拖动滑杆即时生效并持久化保存；通话（`telephony`）与 Siri（`speechRecognition`）音量完全不受影响。
++4. **自适应帧率（30 / 60 FPS）**：根据画面活跃度与无线编码/发送耗时在 30 FPS 与 60 FPS 之间平滑自适应切换。
++5. **完整保留原有输出**：浏览器投屏、无线 CarLife、AirPlay 及原有各品牌仪表输出全部保留。
++6. **Wi-Fi 音频输出（实验）**：福特蒙迪欧模式「声音」页提供实验开关，可复用局域网端口同步转发伴音流（通话与 Siri 仍留在 iPhone）。
++7. **断线自动重连 & 通话时音频恢复**：无线亿联断线后自动退避重连并请求关键帧恢复首帧；`CarPlayAudio` 监听 `AVAudioSession` 中断与路由变化，挂断电话后自动恢复音频引擎与播放。
++
++---
++
++## 一、无 Mac 使用 GitHub Actions 云编译未签名 IPA
++
++1. 在 GitHub 新建一个仓库（建议 Private 私有仓库），将本压缩包解压后的全部文件推送或上传到仓库的 `main` 分支。
++2. 打开仓库顶部的 **Actions** 标签页，在左侧选择 **Build Unsigned iOS IPA (Ford Mondeo Edition)**。
++3. 点击右侧 **Run workflow**（`bundle_id` 默认 `com.hanlinzhou.SameDeviceCarPlayPoC`，也可按需填写自己的 Bundle ID）。
++4. 等待约 3–5 分钟编译完成，在任务底部的 **Artifacts** 中下载 `CarWithin-Mondeo-unsigned-ipa`，解压得到 `CarWithin-Mondeo-unsigned.ipa`。
++5. 将未签名 IPA 导入 **全能签**，选择你的个人/企业证书签名并安装到 iPhone。
++
++---
++
++## 二、导入 MFi 身份文件（源码不含身份文件）
++
++源码不包含 `certificate.p7b`、`leaf.cer`、`private.x963`。安装后需将合法获取的同一套 3 个文件导入 App：
++
++1. 在 iPhone 上打开自带 **「文件」** App → **我的 iPhone** → **CarWithin**。
++2. 新建文件夹命名为 `IdentityImport`，将 `certificate.p7b`、`leaf.cer`、`private.x963` 放入其中。
++3. 重新打开 CarWithin（会自动检测并导入到本机 Keychain，且自动清理私钥临时文件），或进入 **设置 → MFi 身份文件 → 导入 MFi 身份（Documents/IdentityImport）** 手动触发。
++
++---
++
++## 三、2022 福特蒙迪欧豪华版连接步骤
++
++1. **蓝牙音频**：先将 iPhone 蓝牙连接到蒙迪欧原车蓝牙（用于播放 CarPlay 媒体、导航与通话声音）。
++2. **车机热点**：打开蒙迪欧原厂无线亿联界面，让 iPhone 连接车机 Wi-Fi 热点（默认网关/车机 IP 为 `192.168.43.1`）。
++3. **选择输出**：打开 CarWithin → **设置 → 当前输出** 选择 **福特蒙迪欧（无线亿联）**；如需确认车机 IP，可在 **输出设置** 点击 **扫描局域网亿联车机 IP** 或手填 IP。
++4. **启动与调音**：在主界面保存当前 Wi-Fi 信息后点击 **启动 CarPlay**；出画后可直接在车机屏触控操作，点击卡片上的 **双音量调节** 即可随时拖动调整媒体音量与导航提示音量（0–200%）。
+diff --git a/Sources/TDSCarKitCore/InstrumentTouch.swift b/Sources/TDSCarKitCore/InstrumentTouch.swift
+index b9cb2a6..1203ba0 100644
+--- a/Sources/TDSCarKitCore/InstrumentTouch.swift
++++ b/Sources/TDSCarKitCore/InstrumentTouch.swift
+@@ -56,7 +56,7 @@ public struct InstrumentTouchDecoder {
+         let raw = UInt16(u16(0))
+         let action: Action
+         switch raw {
+-        case 2: action = .down
++        case 0, 2: action = .down
+         case 3: action = .move
+         case 1: action = .up
+         default: action = .unknown(raw)
